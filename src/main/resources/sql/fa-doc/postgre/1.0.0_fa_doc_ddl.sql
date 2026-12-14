@@ -179,8 +179,8 @@ INSERT INTO "base_rbac_menu" (
   "id", "parent_id", "name", "sort", "level", "icon", "status", "link_type", "link_url",
   "crt_time", "crt_user", "crt_name", "crt_host", "upd_time", "upd_user", "upd_name", "upd_host", "deleted"
 ) VALUES
-  (28000000, 0, '文档管理', 1, 0, 'book', TRUE, 1, '/admin/dm', '2023-06-30 16:59:00', '1', '超级管理员', '127.0.0.1', NULL, NULL, NULL, NULL, FALSE),
-  (28010000, 28000000, '文档管理', 0, 1, 'book', TRUE, 1, '/admin/dm/doc/doc', '2023-06-30 17:00:28', '1', '超级管理员', '127.0.0.1', NULL, NULL, NULL, NULL, FALSE),
+  (28000000, 0, '文档管理', 1, 0, 'mdi:book', TRUE, 1, '/admin/dm', '2023-06-30 16:59:00', '1', '超级管理员', '127.0.0.1', NULL, NULL, NULL, NULL, FALSE),
+  (28010000, 28000000, '文档管理', 0, 1, 'mdi:book', TRUE, 1, '/admin/dm/doc/doc', '2023-06-30 17:00:28', '1', '超级管理员', '127.0.0.1', NULL, NULL, NULL, NULL, FALSE),
   (28010100, 28010000, '查看', 0, 9, NULL, TRUE, 1, '/admin/dm/doc/view/:id', '2023-07-26 16:54:18', '1', '超级管理员', '127.0.0.1', NULL, NULL, NULL, NULL, FALSE),
   (28010200, 28010000, '编辑', 1, 9, NULL, TRUE, 1, '/admin/dm/doc/edit/:id', '2023-07-26 17:38:17', '1', '超级管理员', '127.0.0.1', NULL, NULL, NULL, NULL, FALSE)
 ON CONFLICT ("id") DO NOTHING;
