@@ -1,6 +1,9 @@
 package com.faber.api.dm.doc.entity;
 
+import com.alibaba.excel.annotation.ExcelIgnore;
 import com.alibaba.excel.annotation.ExcelProperty;
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.alibaba.excel.annotation.write.style.ColumnWidth;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -29,5 +32,10 @@ public class DocChapterDetail extends BaseUpdEntity {
 
     @ExcelProperty("章节富文本内容")
     private String content;
+
+    @JsonIgnore
+    @ExcelIgnore
+    @TableField(select = false)
+    private String plainText;
 
 }

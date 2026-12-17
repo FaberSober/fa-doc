@@ -1,0 +1,160 @@
+package com.faber.api.dm.doc;
+
+import com.faber.api.base.admin.biz.SystemUpdateLogBiz;
+import com.faber.api.base.admin.vo.dto.FaSqlHeader;
+import com.faber.api.dm.doc.biz.*;
+import com.faber.api.dm.doc.entity.DocChapterDetail;
+import com.faber.api.dm.doc.mapper.*;
+import com.faber.api.dm.doc.rest.DocSearchController;
+import com.faber.api.dm.doc.vo.req.DocSearchReqVo;
+import com.faber.core.config.mybatis.MybatisPlusConfig;
+import com.faber.core.constant.FaSetting;
+import com.faber.core.context.BaseContextHandler;
+import com.faber.core.utils.SqlUtils;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class DocSearchTest {
+    private String migration(String db) {
+        List<FaSqlHeader> headers = ReflectionTestUtils.invokeMethod(new SystemUpdateLogBiz(),
+                "loadAndValidateSqlHeaders", "fa-doc", db);
+        return headers.stream().filter(h -> h.getVer() == 1_000_004L).findFirst().orElseThrow().getSql();
+    }
+
+    @Test
+    void validateUpgradeHeaders() {
+        for (String db : List.of("mysql", "postgre")) assertTrue(migration(db).contains("plain_text"));
+    }
+
+    // 两种方言分别提供 DOC_TEST_MYSQL_* 和 DOC_TEST_POSTGRE_*，仅使用独立空库。
+    @ParameterizedTest
+    @ValueSource(strings = {"mysql", "postgre"})
+    void search(String db) throws Exception {
+        String prefix = "DOC_TEST_" + db.toUpperCase(java.util.Locale.ROOT) + "_";
+        String url = System.getenv(prefix + "URL");
+        Assumptions.assumeTrue(url != null);
+        var ds = new DriverManagerDataSource(url, System.getenv(prefix + "USER"), System.getenv(prefix + "PASSWORD"));
+        try (var conn = ds.getConnection(); var sql = conn.createStatement()) {
+            try (var tables = conn.getMetaData().getTables(conn.getCatalog(), conn.getSchema(), "dm_doc%", null)) {
+                assertFalse(tables.next(), "需要没有文档表的临时测试库");
+            }
+            String ddl = SqlUtils.readSqlScript(new org.springframework.core.io.ClassPathResource(
+                    "sql/fa-doc/" + db + "/1.0.0_fa_doc_ddl.sql"));
+            SqlUtils.executeSql(conn, ddl.substring(0, ddl.indexOf("INSERT INTO")));
+            sql.execute("ALTER TABLE dm_doc ADD COLUMN tenant_id VARCHAR(32)");
+            sql.execute("INSERT INTO dm_doc (id,name,tenant_id,crt_user,crt_name) VALUES (1,'数据库备份','t','me','A'),(2,'数据库外部','t','other','B'),(3,'数据库跨租户','x','me','A')");
+            sql.execute("INSERT INTO dm_doc_chapter (id,doc_id,parent_id,name,crt_user,crt_name) VALUES (10,1,0,'上级','me','A'),(11,1,10,'备份','me','A'),(12,1,0,'数据库空章','me','A'),(13,1,0,'数据库删除','me','A')");
+            sql.execute("UPDATE dm_doc_chapter SET deleted=true WHERE id=13");
+            sql.execute("INSERT INTO dm_doc_chapter_detail(id,content,crt_user,crt_name) VALUES (11,'<strong>数据库</strong>备份 %_!','me','A')");
+
+        }
+        var settings = new FaSetting();
+        settings.setTenant(new FaSetting.Tenant());
+        settings.getTenant().setEnabled(true);
+        var config = new MybatisPlusConfig();
+        ReflectionTestUtils.setField(config, "faSetting", settings);
+        var factory = config.sqlSessionFactory(ds, config.globalConfig(ds));
+        BaseContextHandler.setTenantId("t");
+        BaseContextHandler.setUserId("me");
+        BaseContextHandler.setName("A");
+        BaseContextHandler.setLogin(true);
+        try (var session = factory.openSession()) {
+            var details = session.getMapper(DocChapterDetailMapper.class);
+            var chapters = session.getMapper(DocChapterMapper.class);
+            var access = new DocAccessBiz();
+            ReflectionTestUtils.setField(access, "docMapper", session.getMapper(DocMapper.class));
+            ReflectionTestUtils.setField(access, "docUserMapper", session.getMapper(DocUserMapper.class));
+            ReflectionTestUtils.setField(access, "docChapterMapper", chapters);
+            var text = new DocSearchText(details, factory);
+            text.run(); // 尚未执行迁移时不阻断启动
+            try (var conn = ds.getConnection()) {
+                SqlUtils.executeSql(conn, migration(db));
+                SqlUtils.executeSql(conn, migration(db));
+            }
+            session.clearCache();
+            text.run();
+            text.run();
+            assertEquals(0, details.fillText(11, "stale"));
+            var controller = new DocSearchController(new DocSearchBiz(text, access, details, chapters));
+            var q = new DocSearchReqVo();
+            q.setKeyword("数据库");
+            var page = controller.search(q).getData();
+            assertEquals(3, page.getTotal());
+            var hit = page.getRows().stream().filter(r -> Integer.valueOf(11).equals(r.getChapterId())).findFirst().orElseThrow();
+            assertEquals("上级", hit.getPath());
+            assertEquals("数据库备份 %_!", hit.getSummary());
+            q.setPageSize(1);
+            for (int i = 1; i <= 3; i++) {
+                q.setCurrent(i);
+                assertEquals(page.getRows().get(i - 1), controller.search(q).getData().getRows().get(0));
+            }
+            q.setCurrent(1);
+            q.setKeyword("数据库 备份");
+            assertEquals(2, controller.search(q).getData().getTotal());
+            q.setScope(DocSearchReqVo.Scope.DOC);
+            assertEquals(1, controller.search(q).getData().getTotal());
+            q.setScope(DocSearchReqVo.Scope.CHAPTER);
+            assertEquals(0, controller.search(q).getData().getTotal());
+            q.setScope(DocSearchReqVo.Scope.CONTENT);
+            q.setKeyword("%_!");
+            assertEquals(1, controller.search(q).getData().getTotal());
+            var writer = new DocChapterDetailBiz();
+            ReflectionTestUtils.setField(writer, "baseMapper", details);
+            ReflectionTestUtils.setField(writer, "docAccessBiz", access);
+            var history = new DocChapterHisBiz();
+            var historyDetails = new DocChapterHisDetailBiz();
+            var chapterBiz = new DocChapterBiz();
+            var historyMapper = session.getMapper(DocChapterHisMapper.class);
+            ReflectionTestUtils.setField(access, "docChapterHisMapper", historyMapper);
+            ReflectionTestUtils.setField(chapterBiz, "baseMapper", chapters);
+            ReflectionTestUtils.setField(chapterBiz, "docAccessBiz", access);
+            ReflectionTestUtils.setField(history, "baseMapper", historyMapper);
+            ReflectionTestUtils.setField(history, "docChapterBiz", chapterBiz);
+            ReflectionTestUtils.setField(history, "docChapterHisDetailBiz", historyDetails);
+            ReflectionTestUtils.setField(history, "docAccessBiz", access);
+            ReflectionTestUtils.setField(historyDetails, "baseMapper", session.getMapper(DocChapterHisDetailMapper.class));
+            ReflectionTestUtils.setField(historyDetails, "docAccessBiz", access);
+            ReflectionTestUtils.setField(writer, "docChapterHisBiz", history);
+            ReflectionTestUtils.setField(writer, "searchText", text);
+            var row = new DocChapterDetail();
+            row.setId(12);
+            row.setContent("数据库新章");
+            assertTrue(writer.save(row));
+            q.setKeyword("新章");
+            assertEquals(1, controller.search(q).getData().getTotal());
+            row.setContent("更新的新章");
+            assertTrue(writer.updateBatchById(List.of(row)));
+            var saved = historyDetails.getById(history.getTopByChapterId(12).getId());
+            row.setContent("");
+            assertTrue(writer.updateById(row));
+            assertEquals(0, controller.search(q).getData().getTotal());
+            row.setContent(saved.getContent());
+            assertTrue(writer.updateById(row));
+            assertEquals(1, controller.search(q).getData().getTotal());
+            BaseContextHandler.setUserId("guest");
+            assertEquals(0, controller.search(q).getData().getTotal());
+            try (var sql = session.getConnection().createStatement()) {
+                sql.execute("INSERT INTO dm_doc_user(doc_id,user_id,crt_user,crt_name) VALUES (1,'guest','me','A')");
+                session.clearCache();
+                assertEquals(1, controller.search(q).getData().getTotal());
+                sql.execute("UPDATE dm_doc_user SET deleted=true WHERE user_id='guest'");
+                session.clearCache();
+                assertEquals(0, controller.search(q).getData().getTotal());
+                BaseContextHandler.setUserId("me");
+                sql.execute("UPDATE dm_doc SET deleted=true WHERE id=1");
+                session.clearCache();
+                assertEquals(0, controller.search(q).getData().getTotal());
+            }
+        } finally {
+            BaseContextHandler.remove();
+        }
+    }
+}

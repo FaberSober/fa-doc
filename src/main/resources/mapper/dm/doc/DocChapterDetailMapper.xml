@@ -3,4 +3,65 @@
 
 <mapper namespace="com.faber.api.dm.doc.mapper.DocChapterDetailMapper">
 
+    <!-- 手工管理升级的环境可能还没有执行 1.0.4。 -->
+    <select id="hasSearchColumn" resultType="boolean">
+        SELECT COUNT(*) > 0 FROM information_schema.columns
+        WHERE table_name = 'dm_doc_chapter_detail' AND column_name = 'plain_text'
+        <choose>
+            <when test="_databaseId == 'postgre'">AND table_schema = current_schema()</when>
+            <otherwise>AND table_schema = DATABASE()</otherwise>
+        </choose>
+    </select>
+
+    <select id="pendingText" resultType="com.faber.api.dm.doc.entity.DocChapterDetail">
+        SELECT id, content FROM dm_doc_chapter_detail
+        WHERE plain_text IS NULL AND id &gt; #{afterId}
+        ORDER BY id LIMIT 100
+    </select>
+
+    <update id="fillText">
+        UPDATE dm_doc_chapter_detail SET plain_text = #{text}
+        WHERE id = #{id} AND plain_text IS NULL
+    </update>
+
+    <sql id="visibleDocs">
+        d.deleted = ${logicNotDeleted} AND d.id IN
+        <foreach collection="docIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </sql>
+
+    <!-- 先按权限匹配并分页，正文和祖先标题仅为当前页补取。 -->
+    <select id="search" resultType="com.faber.api.dm.doc.vo.ret.DocSearchRetVo">
+        <if test="q.scope.name() == 'ALL' or q.scope.name() == 'DOC'">
+            SELECT d.id AS doc_id, d.name AS doc_name, NULL AS chapter_id, NULL AS chapter_name,
+                   NULL AS parent_id, COALESCE(d.upd_time, d.crt_time) AS updated_at,
+                   CASE WHEN LOWER(d.name) = LOWER(#{q.keyword}) THEN 0
+                        WHEN LOWER(d.name) LIKE LOWER(#{phrase}) ESCAPE '!' THEN 1 ELSE 3 END AS relevance
+            FROM dm_doc d
+            WHERE <include refid="visibleDocs"/>
+            <foreach collection="patterns" item="term">
+                AND LOWER(d.name) LIKE LOWER(#{term}) ESCAPE '!'
+            </foreach>
+        </if>
+        <if test="q.scope.name() == 'ALL'">UNION ALL</if>
+        <if test="q.scope.name() != 'DOC'">
+            SELECT d.id AS doc_id, d.name AS doc_name, c.id AS chapter_id, c.name AS chapter_name,
+                   c.parent_id, GREATEST(COALESCE(c.upd_time, c.crt_time),
+                       COALESCE(t.upd_time, t.crt_time, c.crt_time)) AS updated_at,
+                   CASE WHEN LOWER(c.name) = LOWER(#{q.keyword}) THEN 0
+                        WHEN LOWER(c.name) LIKE LOWER(#{phrase}) ESCAPE '!' THEN 1
+                        WHEN LOWER(t.plain_text) LIKE LOWER(#{phrase}) ESCAPE '!' THEN 2 ELSE 3 END AS relevance
+            FROM dm_doc d
+            JOIN dm_doc_chapter c ON c.doc_id = d.id AND c.deleted = ${logicNotDeleted}
+            LEFT JOIN dm_doc_chapter_detail t ON t.id = c.id
+            WHERE <include refid="visibleDocs"/>
+            <foreach collection="patterns" item="term">
+                AND (
+                    <if test="q.scope.name() != 'CONTENT'">LOWER(c.name) LIKE LOWER(#{term}) ESCAPE '!'</if>
+                    <if test="q.scope.name() == 'ALL'">OR</if>
+                    <if test="q.scope.name() != 'CHAPTER'">LOWER(t.plain_text) LIKE LOWER(#{term}) ESCAPE '!'</if>
+                )
+            </foreach>
+        </if>
+        ORDER BY <if test="!q.newest">relevance,</if> updated_at DESC, doc_id, chapter_id
+    </select>
 </mapper>

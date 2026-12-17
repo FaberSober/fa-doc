@@ -59,6 +59,9 @@ public class DocChapterDetailBiz extends BaseBiz<DocChapterDetailMapper,DocChapt
     @Resource
     DocChapterHisBiz docChapterHisBiz;
 
+    @Resource
+    DocSearchText searchText;
+
     @Override
     public QueryWrapper<DocChapterDetail> parseQuery(QueryParams query) {
         QueryWrapper<DocChapterDetail> wrapper = super.parseQuery(query);
@@ -108,6 +111,7 @@ public class DocChapterDetailBiz extends BaseBiz<DocChapterDetailMapper,DocChapt
     @Override
     public boolean save(DocChapterDetail entity) {
         docAccessBiz.requireChapterAccess(entity.getId());
+        prepareContent(entity);
         return super.save(entity);
     }
 
@@ -124,7 +128,7 @@ public class DocChapterDetailBiz extends BaseBiz<DocChapterDetailMapper,DocChapt
     @Transactional(rollbackFor = Exception.class)
     public boolean updateById(DocChapterDetail entity) {
         docAccessBiz.requireChapterAccess(entity.getId());
-        entity.setContent(cleanHtml(entity.getContent()));
+        prepareContent(entity);
 
         // 判断保存历史记录
         docChapterHisBiz.saveDocChapterDetailHis(entity);
@@ -201,6 +205,11 @@ public class DocChapterDetailBiz extends BaseBiz<DocChapterDetailMapper,DocChapt
     public void removePerBatchByIds(List<Serializable> ids) {
         if (ids == null) return;
         ids.forEach(this::removePerById);
+    }
+
+    private void prepareContent(DocChapterDetail entity) {
+        entity.setContent(cleanHtml(entity.getContent()));
+        entity.setPlainText(searchText.extract(entity.getContent()));
     }
 
     private String cleanHtml(String content) {
