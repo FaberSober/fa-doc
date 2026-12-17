@@ -1,6 +1,5 @@
 package com.faber;
 
-import cn.easyes.starter.register.EsMapperScan;
 import com.dtflys.forest.springboot.annotation.ForestScan;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -22,7 +21,6 @@ import java.util.Set;
 @ServletComponentScan
 //@EnableMethodCache(basePackages = "com.faber")
 @ForestScan("com.faber")
-@EsMapperScan("com.faber.api.**.esmapper") // 不使用ES屏蔽此行代码
 //@EnableFileStorage // https://spring-file-storage.xuyanwu.cn
 public class FaTestApp {
 
