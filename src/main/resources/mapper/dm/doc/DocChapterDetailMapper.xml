@@ -31,7 +31,9 @@
 
     <!-- 先按权限匹配并分页，正文和祖先标题仅为当前页补取。 -->
     <select id="search" resultType="com.faber.api.dm.doc.vo.ret.DocSearchRetVo">
-        <if test="q.scope.name() == 'ALL' or q.scope.name() == 'DOC'">
+        <!-- 阅读页只列出命中章节，避免文档标题占用一条结果。 -->
+        <bind name="includeBoth" value="q.docId == null and q.scope.name() == 'ALL'"/>
+        <if test="includeBoth or q.scope.name() == 'DOC'">
             SELECT d.id AS doc_id, d.name AS doc_name, NULL AS chapter_id, NULL AS chapter_name,
                    NULL AS parent_id, COALESCE(d.upd_time, d.crt_time) AS updated_at,
                    CASE WHEN LOWER(d.name) = LOWER(#{q.keyword}) THEN 0
@@ -42,7 +44,7 @@
                 AND LOWER(d.name) LIKE LOWER(#{term}) ESCAPE '!'
             </foreach>
         </if>
-        <if test="q.scope.name() == 'ALL'">UNION ALL</if>
+        <if test="includeBoth">UNION ALL</if>
         <if test="q.scope.name() != 'DOC'">
             SELECT d.id AS doc_id, d.name AS doc_name, c.id AS chapter_id, c.name AS chapter_name,
                    c.parent_id, GREATEST(COALESCE(c.upd_time, c.crt_time),

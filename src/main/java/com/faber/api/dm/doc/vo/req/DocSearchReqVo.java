@@ -7,6 +7,10 @@ import lombok.Data;
 public class DocSearchReqVo {
     public enum Scope { ALL, DOC, CHAPTER, CONTENT }
 
+    /** 指定时限定为已授权的单篇文档。 */
+    @Positive
+    private Integer docId;
+
     @NotBlank
     @Size(max = 200)
     private String keyword;

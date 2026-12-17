@@ -8,6 +8,7 @@ import com.faber.api.dm.doc.mapper.DocChapterDetailMapper;
 import com.faber.api.dm.doc.mapper.DocChapterMapper;
 import com.faber.api.dm.doc.vo.req.DocSearchReqVo;
 import com.faber.api.dm.doc.vo.ret.DocSearchRetVo;
+import com.faber.core.context.TenantContext;
 import com.faber.core.exception.BuzzException;
 import com.faber.core.vo.msg.TableRet;
 import lombok.RequiredArgsConstructor;
@@ -24,14 +25,35 @@ import java.util.stream.Collectors;
 public class DocSearchBiz {
     private final DocSearchText searchText;
     private final DocAccessBiz access;
+    private final DocBiz docs;
     private final DocChapterDetailMapper details;
     private final DocChapterMapper chapters;
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public TableRet<DocSearchRetVo> search(DocSearchReqVo query) {
+        List<Integer> ids = query.getDocId() == null
+                ? access.getAccessibleDocIds().stream().filter(id -> id > 0).toList()
+                : List.of(access.requireDocAccess(query.getDocId()).getId());
+        return searchChaptersAndDocs(query, ids);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public TableRet<DocSearchRetVo> outSearch(String shareCode, DocSearchReqVo query) {
+        String previousTenant = TenantContext.getTenantId();
+        try {
+            // 公开请求的范围只取自分享码，不能使用客户端传入的文档 ID。
+            Integer id = docs.getPublicByShareCode(shareCode).getId();
+            query.setDocId(id);
+            query.setScope(DocSearchReqVo.Scope.ALL);
+            return searchChaptersAndDocs(query, List.of(id));
+        } finally {
+            TenantContext.setTenantId(previousTenant);
+        }
+    }
+
+    private TableRet<DocSearchRetVo> searchChaptersAndDocs(DocSearchReqVo query, List<Integer> ids) {
         if (!searchText.isReady()) throw new BuzzException("当前数据库尚未启用文档搜索，请检查文档模块升级版本");
         Page<DocSearchRetVo> page = new Page<>(query.getCurrent(), query.getPageSize());
-        List<Integer> ids = access.getAccessibleDocIds().stream().filter(id -> id > 0).toList();
         if (ids.isEmpty()) return new TableRet<>(page);
 
         String keyword = query.getKeyword().replaceAll("(?U)\\s+", " ").strip();
