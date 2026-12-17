@@ -1,5 +1,9 @@
 package com.faber.api.dm.doc;
 
+import cn.hutool.json.JSONUtil;
+import com.faber.api.ai.runtime.security.AgentSecurityContext;
+import com.faber.api.ai.runtime.tool.AgentToolScope;
+import com.faber.api.dm.doc.ai.DocToolProvider;
 import com.faber.api.base.admin.biz.SystemUpdateLogBiz;
 import com.faber.api.base.admin.vo.dto.FaSqlHeader;
 import com.faber.api.dm.doc.biz.*;
@@ -21,6 +25,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
+import java.util.Map;
+import org.springframework.ai.chat.model.ToolContext;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -64,10 +70,7 @@ class DocSearchTest {
         var config = new MybatisPlusConfig();
         ReflectionTestUtils.setField(config, "faSetting", settings);
         var factory = config.sqlSessionFactory(ds, config.globalConfig(ds));
-        BaseContextHandler.setTenantId("t");
-        BaseContextHandler.setUserId("me");
-        BaseContextHandler.setName("A");
-        BaseContextHandler.setLogin(true);
+        restoreContext("me");
         try (var session = factory.openSession()) {
             var details = session.getMapper(DocChapterDetailMapper.class);
             var chapters = session.getMapper(DocChapterMapper.class);
@@ -77,6 +80,11 @@ class DocSearchTest {
             ReflectionTestUtils.setField(access, "docChapterMapper", chapters);
             var text = new DocSearchText(details, factory);
             text.run(); // 尚未执行迁移时不阻断启动
+            var docs = new DocBiz();
+            ReflectionTestUtils.setField(docs, "baseMapper", session.getMapper(DocMapper.class));
+            var searchBiz = new DocSearchBiz(text, access, docs, details, chapters);
+            assertEquals(1, searchBiz.searchCatalog(1, "备份", 10).chapters().getTotal());
+            session.commit(true); // 释放目录查询持有的表锁，再用独立连接升级
             try (var conn = ds.getConnection()) {
                 SqlUtils.executeSql(conn, migration(db));
                 SqlUtils.executeSql(conn, migration(db));
@@ -85,9 +93,7 @@ class DocSearchTest {
             text.run();
             text.run();
             assertEquals(0, details.fillText(11, "stale"));
-            var docs = new DocBiz();
-            ReflectionTestUtils.setField(docs, "baseMapper", session.getMapper(DocMapper.class));
-            var controller = new DocSearchController(new DocSearchBiz(text, access, docs, details, chapters));
+            var controller = new DocSearchController(searchBiz);
             var q = new DocSearchReqVo();
             q.setKeyword("数据库");
             var page = controller.search(q).getData();
@@ -155,6 +161,34 @@ class DocSearchTest {
             row.setContent("");
             assertTrue(writer.updateById(row));
             assertEquals(0, controller.search(q).getData().getTotal());
+            var provider = new DocToolProvider(searchBiz, chapterBiz, writer, access, null);
+            var tools = provider.listTools(AgentToolScope.builder().agentId(3)
+                    .autonomousConfig(Map.of("enabledBuiltinTools", List.of("doc_search", "doc_read_chapter"))).build());
+            var search = tools.get(0).toToolCallback();
+            var read = tools.get(1).toToolCallback();
+            var me = context("me");
+            var guest = context("guest");
+            var old = JSONUtil.parseObj(search.call("{\"keyword\":\"新章\"}", me));
+            assertEquals(0, old.getInt("totalMatchedChapters"));
+            var body = JSONUtil.parseObj(search.call("{\"keyword\":\"%_!\"}", me));
+            assertEquals(0, body.getInt("docCount"));
+            assertEquals(1, body.getInt("totalMatchedChapters"));
+            var match = body.getJSONArray("chapters").getJSONObject(0);
+            assertEquals(11, match.getInt("id"));
+            assertEquals("数据库备份", match.getStr("docName"));
+            assertTrue(JSONUtil.parseObj(read.call("{\"chapterId\":11}", me)).getStr("content").contains("%_!"));
+            var directory = JSONUtil.parseObj(search.call("{\"limit\":1}", me));
+            assertEquals(1, directory.getInt("totalMatchedDocs"));
+            assertEquals(false, directory.getJSONArray("docs").getJSONObject(0).getBool("isPublic"));
+            assertEquals(3, directory.getInt("totalMatchedChapters"));
+            assertEquals(1, directory.getInt("chapterCount"));
+            assertTrue(directory.getBool("chaptersTruncated"));
+            var scoped = JSONUtil.parseObj(search.call("{\"docId\":1,\"keyword\":\"数据库 备份\"}", me));
+            assertEquals(1, scoped.getInt("totalChapters"));
+            assertEquals(11, scoped.getJSONArray("chapters").getJSONObject(0).getInt("id"));
+            assertThrows(UserNoPermissionException.class, () -> search.call("{\"docId\":2}", me));
+            assertThrows(BuzzException.class, () -> search.call("{\"docId\":3}", me));
+            restoreContext("me");
             row.setContent(saved.getContent());
             assertTrue(writer.updateById(row));
             assertEquals(1, controller.search(q).getData().getTotal());
@@ -166,8 +200,14 @@ class DocSearchTest {
                 assertEquals(1, controller.search(q).getData().getTotal());
                 within.setKeyword("备份");
                 assertEquals(1, controller.search(within).getData().getTotal());
+                String lookup = "{\"docId\":1,\"keyword\":\"新章\"}";
+                assertEquals(1, JSONUtil.parseObj(search.call(lookup, guest)).getInt("totalChapters"));
                 sql.execute("UPDATE dm_doc_user SET deleted=true WHERE user_id='guest'");
                 session.clearCache();
+                assertThrows(UserNoPermissionException.class, () -> search.call(lookup, guest));
+                assertThrows(UserNoPermissionException.class, () -> read.call("{\"chapterId\":12}", guest));
+                assertEquals(0, JSONUtil.parseObj(search.call("{}", guest)).getInt("chapterCount"));
+                restoreContext("guest");
                 assertEquals(0, controller.search(q).getData().getTotal());
                 assertThrows(UserNoPermissionException.class, () -> controller.search(within));
                 sql.execute("UPDATE dm_doc SET share_code='public1', is_public=true WHERE id=1");
@@ -185,12 +225,38 @@ class DocSearchTest {
                 assertThrows(BuzzException.class, () -> controller.outSearch("public1", within));
                 BaseContextHandler.setTenantId("t");
                 BaseContextHandler.setUserId("me");
+                for (int i = 100; i < 131; i++) {
+                    sql.addBatch("INSERT INTO dm_doc_chapter (id,doc_id,parent_id,name,crt_user,crt_name) VALUES ("
+                            + i + ",1,0,'分页验证','me','A')");
+                }
+                sql.executeBatch();
+                session.clearCache();
+                var capped = JSONUtil.parseObj(search.call("{\"docId\":1,\"keyword\":\"分页验证\",\"limit\":99}", me));
+                assertEquals(31, capped.getInt("totalChapters"));
+                assertEquals(30, capped.getJSONArray("chapters").size());
+                assertTrue(capped.getBool("truncated"));
+                restoreContext("me");
                 sql.execute("UPDATE dm_doc SET deleted=true WHERE id=1");
                 session.clearCache();
                 assertEquals(0, controller.search(q).getData().getTotal());
+                assertEquals(0, JSONUtil.parseObj(search.call("{}", me)).getInt("chapterCount"));
             }
         } finally {
             BaseContextHandler.remove();
         }
+    }
+
+    private ToolContext context(String user) {
+        return new ToolContext(AgentSecurityContext.builder().runId("doc-test").agentId(3)
+                .executionMode(AgentSecurityContext.MODE_PORTAL).authenticated(true)
+                .userId(user).tenantId("t").build().toToolContextMap());
+    }
+
+    // 工具执行结束会清理线程上下文，后续业务调用重新设置登录用户。
+    private void restoreContext(String user) {
+        BaseContextHandler.setTenantId("t");
+        BaseContextHandler.setUserId(user);
+        BaseContextHandler.setName("A");
+        BaseContextHandler.setLogin(true);
     }
 }

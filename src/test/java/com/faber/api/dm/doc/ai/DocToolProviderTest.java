@@ -2,15 +2,15 @@ package com.faber.api.dm.doc.ai;
 
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
-import com.baomidou.mybatisplus.core.toolkit.support.SFunction;
-import com.baomidou.mybatisplus.extension.conditions.query.LambdaQueryChainWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.faber.api.ai.runtime.context.ToolResultTruncator;
 import com.faber.api.ai.runtime.security.AgentSecurityContext;
 import com.faber.api.ai.runtime.tool.AgentTool;
 import com.faber.api.ai.runtime.tool.AgentToolRegistry;
 import com.faber.api.ai.runtime.tool.AgentToolScope;
 import com.faber.api.dm.doc.biz.DocAccessBiz;
-import com.faber.api.dm.doc.biz.DocBiz;
+import com.faber.api.dm.doc.biz.DocSearchBiz;
+import com.faber.api.dm.doc.vo.ret.DocSearchRetVo;
 import com.faber.api.dm.doc.biz.DocChapterBiz;
 import com.faber.api.dm.doc.biz.DocChapterDetailBiz;
 import com.faber.api.dm.doc.entity.Doc;
@@ -29,9 +29,6 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.RETURNS_SELF;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -62,19 +59,19 @@ class DocToolProviderTest {
     }
 
     @SuppressWarnings("unchecked")
-    private DocToolProvider createProvider(DocBiz docBiz,
+    private DocToolProvider createProvider(DocSearchBiz searchBiz,
                                            DocChapterBiz chapterBiz,
                                            DocChapterDetailBiz detailBiz,
                                            DocAccessBiz accessBiz) {
         ObjectProvider<ToolResultTruncator> truncatorProvider = mock(ObjectProvider.class);
         when(truncatorProvider.getIfAvailable()).thenReturn(ToolResultTruncator.defaultInstance());
-        return new DocToolProvider(docBiz, chapterBiz, detailBiz, accessBiz, truncatorProvider);
+        return new DocToolProvider(searchBiz, chapterBiz, detailBiz, accessBiz, truncatorProvider);
     }
 
     @Test
     void registersCatalogToolsAndRejectsMissingOrAnonymousContext() {
         DocToolProvider provider = createProvider(
-                mock(DocBiz.class), mock(DocChapterBiz.class), mock(DocChapterDetailBiz.class), mock(DocAccessBiz.class)
+                mock(DocSearchBiz.class), mock(DocChapterBiz.class), mock(DocChapterDetailBiz.class), mock(DocAccessBiz.class)
         );
         AgentToolRegistry registry = new AgentToolRegistry(List.of(provider));
         assertEquals(2, registry.listCatalogMetadata().size());
@@ -96,70 +93,57 @@ class DocToolProviderTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void docSearchOnlyReturnsAccessibleDocsAndReturnsEmptyWhenUserHasNoAccess() {
-        DocBiz docBiz = mock(DocBiz.class);
-        DocChapterBiz chapterBiz = mock(DocChapterBiz.class);
-        DocChapterDetailBiz detailBiz = mock(DocChapterDetailBiz.class);
-        DocAccessBiz accessBiz = mock(DocAccessBiz.class);
+    void searchPreservesIndependentTotalsLimitsAndChapterIds() {
+        var search = mock(DocSearchBiz.class);
+        var provider = createProvider(search, mock(DocChapterBiz.class), mock(DocChapterDetailBiz.class), mock(DocAccessBiz.class));
+        var scope = AgentToolScope.builder().agentId(3)
+                .autonomousConfig(Map.of("enabledBuiltinTools", List.of(DocToolProvider.TOOL_DOC_SEARCH))).build();
+        var tool = provider.listTools(scope).get(0).toToolCallback();
 
-        when(accessBiz.getAccessibleDocIds()).thenAnswer(inv -> {
-            if ("u-allowed".equals(BaseContextHandler.getUserId())) {
-                return List.of(101);
-            }
-            return List.of(0);
-        });
+        String oversized = JSONUtil.toJsonStr(Map.of("keyword", "词".repeat(201)));
+        assertThrows(BuzzException.class, () -> tool.call(oversized, portalContext("u-allowed")));
 
-        Doc doc = new Doc();
+        var doc = new Doc();
         doc.setId(101);
         doc.setName("研发规范手册");
-        doc.setIsPublic(false);
+        var hit = new DocSearchRetVo();
+        hit.setChapterId(1001);
+        hit.setDocId(101);
+        hit.setDocName(doc.getName());
+        hit.setChapterName("第一章");
+        hit.setParentId(0);
+        hit.setSort(4);
+        var docs = new Page<Doc>(1, 1, 2).setRecords(List.of(doc));
+        var chapters = new Page<DocSearchRetVo>(1, 1, 3).setRecords(List.of(hit));
+        when(search.searchCatalog(null, "正文", 1)).thenAnswer(inv -> {
+            assertEquals("u-allowed", BaseContextHandler.getUserId());
+            return new DocSearchBiz.Catalog(null, docs, chapters);
+        });
+        var result = JSONUtil.parseObj(tool.call("{\"keyword\":\"正文\",\"limit\":1}", portalContext("u-allowed")));
+        assertEquals(1, result.getInt("docCount"));
+        assertEquals(2, result.getInt("totalMatchedDocs"));
+        assertTrue(result.getBool("docsTruncated"));
+        assertEquals(3, result.getInt("totalMatchedChapters"));
+        assertTrue(result.getBool("chaptersTruncated"));
+        var chapter = result.getJSONArray("chapters").getJSONObject(0);
+        assertEquals(1001, chapter.getInt("id"));
+        assertEquals(4, chapter.getInt("sort"));
+        assertEquals("研发规范手册", chapter.getStr("docName"));
 
-        LambdaQueryChainWrapper<Doc> docQuery = mock(LambdaQueryChainWrapper.class, RETURNS_SELF);
-        doReturn(docQuery).when(docQuery).in(any(), any(java.util.Collection.class));
-        doReturn(docQuery).when(docQuery).like(any(), any());
-        doReturn(docQuery).when(docQuery).orderByDesc(any(SFunction.class));
-        when(docQuery.list()).thenReturn(List.of(doc));
-        when(docBiz.lambdaQuery()).thenReturn(docQuery);
-
-        DocChapter chapter = new DocChapter();
-        chapter.setId(1001);
-        chapter.setDocId(101);
-        chapter.setParentId(0);
-        chapter.setName("代码提交规范");
-        chapter.setSort(1);
-
-        LambdaQueryChainWrapper<DocChapter> chapterQuery = mock(LambdaQueryChainWrapper.class, RETURNS_SELF);
-        doReturn(chapterQuery).when(chapterQuery).in(any(), any(java.util.Collection.class));
-        doReturn(chapterQuery).when(chapterQuery).like(any(), any());
-        doReturn(chapterQuery).when(chapterQuery).orderByAsc(any(SFunction.class));
-        when(chapterQuery.list()).thenReturn(List.of(chapter));
-        when(chapterBiz.lambdaQuery()).thenReturn(chapterQuery);
-
-        DocToolProvider provider = createProvider(docBiz, chapterBiz, detailBiz, accessBiz);
-        AgentToolScope scope = AgentToolScope.builder()
-                .agentId(3)
-                .autonomousConfig(Map.of("enabledBuiltinTools", List.of(DocToolProvider.TOOL_DOC_SEARCH)))
-                .build();
-        AgentTool searchTool = provider.listTools(scope).get(0);
-
-        // Allowed user sees accessible doc & chapter
-        String allowedRes = searchTool.toToolCallback().call("{\"keyword\":\"规范\"}", portalContext("u-allowed"));
-        JSONObject allowedJson = JSONUtil.parseObj(allowedRes);
-        assertEquals(1, allowedJson.getInt("docCount"));
-        assertEquals(1, allowedJson.getInt("chapterCount"));
-        assertEquals("研发规范手册", allowedJson.getJSONArray("docs").getJSONObject(0).getStr("name"));
-
-        // Unauthorized user gets empty result
-        String deniedRes = searchTool.toToolCallback().call("{\"keyword\":\"规范\"}", portalContext("u-denied"));
-        JSONObject deniedJson = JSONUtil.parseObj(deniedRes);
-        assertEquals(0, deniedJson.getInt("docCount"));
-        assertEquals(0, deniedJson.getInt("chapterCount"));
+        when(search.searchCatalog(101, null, 30)).thenReturn(new DocSearchBiz.Catalog(doc, new Page<>(), chapters));
+        var scoped = JSONUtil.parseObj(tool.call("{\"docId\":101,\"limit\":99}", portalContext("u-allowed")));
+        assertEquals(101, scoped.getJSONObject("doc").getInt("id"));
+        assertEquals(3, scoped.getInt("totalChapters"));
+        assertEquals(1, scoped.getInt("chapterCount"));
+        when(search.searchCatalog(null, null, 20)).thenReturn(new DocSearchBiz.Catalog(null, new Page<>(), new Page<>()));
+        var empty = JSONUtil.parseObj(tool.call("{}", portalContext("u-denied")));
+        assertEquals(0, empty.getInt("docCount"));
+        assertEquals(0, empty.getInt("totalMatchedChapters"));
     }
 
     @Test
     void docReadChapterEnforcesDocAccessAndTruncatesLongContent() {
-        DocBiz docBiz = mock(DocBiz.class);
+        DocSearchBiz searchBiz = mock(DocSearchBiz.class);
         DocChapterBiz chapterBiz = mock(DocChapterBiz.class);
         DocChapterDetailBiz detailBiz = mock(DocChapterDetailBiz.class);
         DocAccessBiz accessBiz = mock(DocAccessBiz.class);
@@ -187,7 +171,7 @@ class DocToolProviderTest {
         detail.setContent("<h1>总则</h1><p>" + "规范条款内容。".repeat(300) + "</p>");
         when(detailBiz.getById(1001)).thenReturn(detail);
 
-        DocToolProvider provider = createProvider(docBiz, chapterBiz, detailBiz, accessBiz);
+        DocToolProvider provider = createProvider(searchBiz, chapterBiz, detailBiz, accessBiz);
         AgentToolScope scope = AgentToolScope.builder()
                 .agentId(3)
                 .autonomousConfig(Map.of("enabledBuiltinTools", List.of(DocToolProvider.TOOL_DOC_READ_CHAPTER)))

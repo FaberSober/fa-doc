@@ -10,12 +10,13 @@ import com.faber.api.ai.runtime.tool.AgentToolMetadata;
 import com.faber.api.ai.runtime.tool.AgentToolProvider;
 import com.faber.api.ai.runtime.tool.AgentToolScope;
 import com.faber.api.dm.doc.biz.DocAccessBiz;
-import com.faber.api.dm.doc.biz.DocBiz;
+import com.faber.api.dm.doc.biz.DocSearchBiz;
 import com.faber.api.dm.doc.biz.DocChapterBiz;
 import com.faber.api.dm.doc.biz.DocChapterDetailBiz;
 import com.faber.api.dm.doc.entity.Doc;
 import com.faber.api.dm.doc.entity.DocChapter;
 import com.faber.api.dm.doc.entity.DocChapterDetail;
+import com.faber.api.dm.doc.vo.req.DocSearchReqVo;
 import com.faber.core.exception.BuzzException;
 import org.jsoup.Jsoup;
 import org.springframework.ai.chat.model.ToolContext;
@@ -26,7 +27,6 @@ import org.springframework.beans.factory.ObjectProvider;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -54,11 +54,12 @@ public class DocToolProvider implements AgentToolProvider {
               "properties": {
                 "keyword": {
                   "type": "string",
-                  "description": "文档名称或章节标题模糊检索关键词"
+                  "maxLength": %d,
+                  "description": "检索文档名、章节标题和当前正文，多个关键词用空格分隔，留空浏览目录"
                 },
                 "docId": {
                   "type": "integer",
-                  "description": "可选，指定文档 ID 时仅检索该文档下的章节目录"
+                  "description": "可选，指定文档 ID 时仅检索该文档下的章节标题和当前正文"
                 },
                 "limit": {
                   "type": "integer",
@@ -66,7 +67,7 @@ public class DocToolProvider implements AgentToolProvider {
                 }
               }
             }
-            """;
+            """.formatted(DocSearchReqVo.MAX_KEYWORD_LENGTH);
 
     private static final String READ_CHAPTER_SCHEMA = """
             {
@@ -88,18 +89,18 @@ public class DocToolProvider implements AgentToolProvider {
             }
             """;
 
-    private final DocBiz docBiz;
+    private final DocSearchBiz searchBiz;
     private final DocChapterBiz docChapterBiz;
     private final DocChapterDetailBiz docChapterDetailBiz;
     private final DocAccessBiz docAccessBiz;
     private final ToolResultTruncator truncator;
 
-    public DocToolProvider(DocBiz docBiz,
+    public DocToolProvider(DocSearchBiz searchBiz,
                            DocChapterBiz docChapterBiz,
                            DocChapterDetailBiz docChapterDetailBiz,
                            DocAccessBiz docAccessBiz,
                            ObjectProvider<ToolResultTruncator> truncatorProvider) {
-        this.docBiz = docBiz;
+        this.searchBiz = searchBiz;
         this.docChapterBiz = docChapterBiz;
         this.docChapterDetailBiz = docChapterDetailBiz;
         this.docAccessBiz = docAccessBiz;
@@ -136,7 +137,7 @@ public class DocToolProvider implements AgentToolProvider {
                 .displayName("企业文档检索")
                 .category(AgentToolMetadata.CATEGORY_ATOMIC_LOCAL)
                 .groupName("企业文档")
-                .description("按关键词搜索当前用户有权限访问的企业文档与章节目录（只读，严格权限隔离）")
+                .description("搜索有权访问的文档名、章节标题和当前正文。可将 chapters 中的 id 作为 chapterId 传给 doc_read_chapter 读取原文。")
                 .requiresApproval(false)
                 .requireAuth(true)
                 .riskLevel(1)
@@ -182,92 +183,33 @@ public class DocToolProvider implements AgentToolProvider {
     String executeDocSearch(String rawArgs, AgentSecurityContext securityContext) {
         JSONObject args = parseJsonObject(rawArgs);
         String keyword = StrUtil.trimToNull(args.getStr("keyword"));
+        if (keyword != null && keyword.length() > DocSearchReqVo.MAX_KEYWORD_LENGTH) {
+            throw new BuzzException("搜索关键词不能超过" + DocSearchReqVo.MAX_KEYWORD_LENGTH + "个字符");
+        }
         Integer docId = parseOptionalInt(args.get("docId"), "docId");
         int limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, args.getInt("limit", DEFAULT_SEARCH_LIMIT)));
 
         return securityContext.runWithContext(() -> {
-            if (docId != null) {
-                Doc doc = docAccessBiz.requireDocAccess(docId);
-                var chapterQuery = docChapterBiz.lambdaQuery()
-                        .eq(DocChapter::getDocId, docId);
-                if (keyword != null) {
-                    chapterQuery.like(DocChapter::getName, keyword);
-                }
-                chapterQuery.orderByAsc(DocChapter::getSort).orderByAsc(DocChapter::getId);
-                List<DocChapter> allChapters = chapterQuery.list();
-                if (allChapters == null) {
-                    allChapters = List.of();
-                }
-                boolean truncated = allChapters.size() > limit;
-                List<DocChapter> limited = truncated ? allChapters.subList(0, limit) : allChapters;
-
-                Map<String, Object> result = new LinkedHashMap<>();
-                result.put("doc", projectDoc(doc));
-                result.put("chapterCount", limited.size());
-                result.put("totalChapters", allChapters.size());
-                result.put("truncated", truncated);
-                result.put("chapters", limited.stream()
-                        .map(ch -> projectChapter(ch, doc.getName()))
-                        .toList());
-                return JSONUtil.toJsonStr(result);
-            }
-
-            List<Integer> rawAccessible = docAccessBiz.getAccessibleDocIds();
-            List<Integer> accessibleDocIds = rawAccessible == null ? List.of() : rawAccessible.stream()
-                    .filter(id -> id != null && id > 0)
-                    .toList();
-            if (accessibleDocIds.isEmpty()) {
-                Map<String, Object> empty = new LinkedHashMap<>();
-                empty.put("docCount", 0);
-                empty.put("chapterCount", 0);
-                empty.put("docs", List.of());
-                empty.put("chapters", List.of());
-                return JSONUtil.toJsonStr(empty);
-            }
-
-            var docQuery = docBiz.lambdaQuery().in(Doc::getId, accessibleDocIds);
-            if (keyword != null) {
-                docQuery.like(Doc::getName, keyword);
-            }
-            docQuery.orderByDesc(Doc::getUpdTime).orderByDesc(Doc::getId);
-            List<Doc> matchedDocs = docQuery.list();
-            if (matchedDocs == null) {
-                matchedDocs = List.of();
-            }
-            boolean docsTruncated = matchedDocs.size() > limit;
-            List<Doc> limitedDocs = docsTruncated ? matchedDocs.subList(0, limit) : matchedDocs;
-
-            var chapterQuery = docChapterBiz.lambdaQuery().in(DocChapter::getDocId, accessibleDocIds);
-            if (keyword != null) {
-                chapterQuery.like(DocChapter::getName, keyword);
-            }
-            chapterQuery.orderByAsc(DocChapter::getDocId)
-                    .orderByAsc(DocChapter::getSort)
-                    .orderByAsc(DocChapter::getId);
-            List<DocChapter> matchedChapters = chapterQuery.list();
-            if (matchedChapters == null) {
-                matchedChapters = List.of();
-            }
-            boolean chaptersTruncated = matchedChapters.size() > limit;
-            List<DocChapter> limitedChapters = chaptersTruncated ? matchedChapters.subList(0, limit) : matchedChapters;
-
-            Map<Integer, String> docNameMap = new HashMap<>();
-            for (Doc d : limitedDocs) {
-                if (d != null && d.getId() != null) {
-                    docNameMap.put(d.getId(), d.getName());
-                }
-            }
-
+            var catalog = searchBiz.searchCatalog(docId, keyword, limit);
+            var chapters = catalog.chapters();
             Map<String, Object> result = new LinkedHashMap<>();
-            result.put("docCount", limitedDocs.size());
-            result.put("totalMatchedDocs", matchedDocs.size());
-            result.put("docsTruncated", docsTruncated);
-            result.put("docs", limitedDocs.stream().map(this::projectDoc).toList());
-            result.put("chapterCount", limitedChapters.size());
-            result.put("totalMatchedChapters", matchedChapters.size());
-            result.put("chaptersTruncated", chaptersTruncated);
-            result.put("chapters", limitedChapters.stream()
-                    .map(ch -> projectChapter(ch, docNameMap.get(ch.getDocId())))
+            if (docId != null) {
+                result.put("doc", projectDoc(catalog.doc()));
+                result.put("totalChapters", chapters.getTotal());
+                result.put("truncated", chapters.getTotal() > limit);
+            } else {
+                var docs = catalog.documents();
+                result.put("docCount", docs.getRecords().size());
+                result.put("totalMatchedDocs", docs.getTotal());
+                result.put("docsTruncated", docs.getTotal() > limit);
+                result.put("docs", docs.getRecords().stream().map(this::projectDoc).toList());
+                result.put("totalMatchedChapters", chapters.getTotal());
+                result.put("chaptersTruncated", chapters.getTotal() > limit);
+            }
+            result.put("chapterCount", chapters.getRecords().size());
+            result.put("chapters", chapters.getRecords().stream()
+                    .map(hit -> projectChapter(hit.getChapterId(), hit.getDocId(), hit.getDocName(),
+                            hit.getParentId(), hit.getChapterName(), hit.getSort()))
                     .toList());
             return JSONUtil.toJsonStr(result);
         });
@@ -372,15 +314,21 @@ public class DocToolProvider implements AgentToolProvider {
     }
 
     private Map<String, Object> projectChapter(DocChapter chapter, String docName) {
+        return projectChapter(chapter.getId(), chapter.getDocId(), docName, chapter.getParentId(),
+                chapter.getName(), chapter.getSort());
+    }
+
+    private Map<String, Object> projectChapter(Integer id, Integer docId, String docName,
+                                               Integer parentId, String name, Integer sort) {
         Map<String, Object> item = new LinkedHashMap<>();
-        item.put("id", chapter.getId());
-        item.put("docId", chapter.getDocId());
+        item.put("id", id);
+        item.put("docId", docId);
         if (StrUtil.isNotBlank(docName)) {
             item.put("docName", docName);
         }
-        item.put("parentId", chapter.getParentId());
-        item.put("name", chapter.getName());
-        item.put("sort", chapter.getSort());
+        item.put("parentId", parentId);
+        item.put("name", name);
+        item.put("sort", sort);
         return item;
     }
 

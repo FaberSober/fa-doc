@@ -5,6 +5,8 @@ import lombok.Data;
 
 @Data
 public class DocSearchReqVo {
+    public static final int MAX_KEYWORD_LENGTH = 200;
+
     public enum Scope { ALL, DOC, CHAPTER, CONTENT }
 
     /** 指定时限定为已授权的单篇文档。 */
@@ -12,7 +14,7 @@ public class DocSearchReqVo {
     private Integer docId;
 
     @NotBlank
-    @Size(max = 200)
+    @Size(max = MAX_KEYWORD_LENGTH)
     private String keyword;
     @NotNull
     private Scope scope = Scope.ALL;

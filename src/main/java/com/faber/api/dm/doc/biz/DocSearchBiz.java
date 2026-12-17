@@ -2,6 +2,7 @@ package com.faber.api.dm.doc.biz;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.faber.api.dm.doc.entity.Doc;
 import com.faber.api.dm.doc.entity.DocChapter;
 import com.faber.api.dm.doc.entity.DocChapterDetail;
 import com.faber.api.dm.doc.mapper.DocChapterDetailMapper;
@@ -32,7 +33,7 @@ public class DocSearchBiz {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public TableRet<DocSearchRetVo> search(DocSearchReqVo query) {
         List<Integer> ids = query.getDocId() == null
-                ? access.getAccessibleDocIds().stream().filter(id -> id > 0).toList()
+                ? accessibleIds()
                 : List.of(access.requireDocAccess(query.getDocId()).getId());
         return searchChaptersAndDocs(query, ids);
     }
@@ -52,15 +53,15 @@ public class DocSearchBiz {
     }
 
     private TableRet<DocSearchRetVo> searchChaptersAndDocs(DocSearchReqVo query, List<Integer> ids) {
-        if (!searchText.isReady()) throw new BuzzException("当前数据库尚未启用文档搜索，请检查文档模块升级版本");
+        requireSearchReady();
         Page<DocSearchRetVo> page = new Page<>(query.getCurrent(), query.getPageSize());
         if (ids.isEmpty()) return new TableRet<>(page);
 
-        String keyword = query.getKeyword().replaceAll("(?U)\\s+", " ").strip();
+        String keyword = normalize(query.getKeyword());
         if (keyword.isEmpty()) return new TableRet<>(page);
         query.setKeyword(keyword);
-        List<String> terms = Arrays.stream(keyword.split(" ")).distinct().toList();
-        List<String> patterns = terms.stream().map(DocSearchBiz::containsPattern).toList();
+        List<String> terms = terms(keyword);
+        List<String> patterns = patterns(terms);
         page.setOptimizeCountSql(false);
         details.search(page, query, ids, patterns, containsPattern(keyword));
         List<DocSearchRetVo> rows = page.getRecords().stream().filter(row -> row.getChapterId() != null).toList();
@@ -69,6 +70,43 @@ public class DocSearchBiz {
             if (query.getScope() != DocSearchReqVo.Scope.CHAPTER) fillSummaries(rows, terms);
         }
         return new TableRet<>(page);
+    }
+
+    public record Catalog(Doc doc, Page<Doc> documents, Page<DocSearchRetVo> chapters) {}
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Catalog searchCatalog(Integer docId, String keyword, int limit) {
+        Doc doc = docId == null ? null : access.requireDocAccess(docId);
+        List<Integer> ids = doc == null ? accessibleIds() : List.of(doc.getId());
+        var result = new Catalog(doc, new Page<>(1, limit), new Page<>(1, limit));
+        if (ids.isEmpty()) return result;
+
+        List<String> patterns = patterns(terms(normalize(keyword)));
+        // 未升级正文列的环境仍保留原有标题检索和目录浏览。
+        var scope = searchText.isReady() ? DocSearchReqVo.Scope.ALL : DocSearchReqVo.Scope.CHAPTER;
+        if (doc == null) details.catalogDocs(result.documents(), ids, patterns);
+        details.catalogChapters(result.chapters(), ids, patterns, scope.name());
+        return result;
+    }
+
+    private List<Integer> accessibleIds() {
+        return access.getAccessibleDocIds().stream().filter(id -> id > 0).toList();
+    }
+
+    private void requireSearchReady() {
+        if (!searchText.isReady()) throw new BuzzException("当前数据库尚未启用文档搜索，请检查文档模块升级版本");
+    }
+
+    private static String normalize(String keyword) {
+        return keyword == null ? "" : keyword.replaceAll("(?U)\\s+", " ").strip();
+    }
+
+    private static List<String> terms(String keyword) {
+        return keyword.isEmpty() ? List.of() : Arrays.stream(keyword.split(" ")).distinct().toList();
+    }
+
+    private static List<String> patterns(List<String> terms) {
+        return terms.stream().map(DocSearchBiz::containsPattern).toList();
     }
 
     private static String containsPattern(String text) {

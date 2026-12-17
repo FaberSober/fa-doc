@@ -13,6 +13,8 @@ public class DocSearchRetVo {
     private String chapterName;
     @JsonIgnore
     private Integer parentId;
+    @JsonIgnore
+    private Integer sort;
     private String path;
     private String summary;
     private Date updatedAt;

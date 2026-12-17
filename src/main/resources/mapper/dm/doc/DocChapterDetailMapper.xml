@@ -29,6 +29,41 @@
         <foreach collection="docIds" item="id" open="(" separator="," close=")">#{id}</foreach>
     </sql>
 
+    <sql id="docTerms">
+        <foreach collection="patterns" item="term">
+            AND LOWER(d.name) LIKE LOWER(#{term}) ESCAPE '!'
+        </foreach>
+    </sql>
+
+    <sql id="chapterTerms">
+        <foreach collection="patterns" item="term">
+            AND (
+                <if test="scope != 'CONTENT'">LOWER(c.name) LIKE LOWER(#{term}) ESCAPE '!'</if>
+                <if test="scope == 'ALL'">OR</if>
+                <if test="scope != 'CHAPTER'">LOWER(t.plain_text) LIKE LOWER(#{term}) ESCAPE '!'</if>
+            )
+        </foreach>
+    </sql>
+
+    <!-- AI 工具按文档、章节分别计数和分页，浏览目录时无需关联正文。 -->
+    <select id="catalogDocs" resultType="com.faber.api.dm.doc.entity.Doc">
+        SELECT d.id, d.name, d.is_public
+        FROM dm_doc d
+        WHERE <include refid="visibleDocs"/>
+        <include refid="docTerms"/>
+        ORDER BY d.upd_time DESC, d.id DESC
+    </select>
+
+    <select id="catalogChapters" resultType="com.faber.api.dm.doc.vo.ret.DocSearchRetVo">
+        SELECT d.id AS doc_id, d.name AS doc_name, c.id AS chapter_id, c.name AS chapter_name, c.parent_id, c.sort
+        FROM dm_doc d
+        JOIN dm_doc_chapter c ON c.doc_id = d.id AND c.deleted = ${logicNotDeleted}
+        <if test="!patterns.isEmpty() and scope != 'CHAPTER'">LEFT JOIN dm_doc_chapter_detail t ON t.id = c.id</if>
+        WHERE <include refid="visibleDocs"/>
+        <include refid="chapterTerms"/>
+        ORDER BY c.doc_id, c.sort, c.id
+    </select>
+
     <!-- 先按权限匹配并分页，正文和祖先标题仅为当前页补取。 -->
     <select id="search" resultType="com.faber.api.dm.doc.vo.ret.DocSearchRetVo">
         <!-- 阅读页只列出命中章节，避免文档标题占用一条结果。 -->
@@ -40,9 +75,7 @@
                         WHEN LOWER(d.name) LIKE LOWER(#{phrase}) ESCAPE '!' THEN 1 ELSE 3 END AS relevance
             FROM dm_doc d
             WHERE <include refid="visibleDocs"/>
-            <foreach collection="patterns" item="term">
-                AND LOWER(d.name) LIKE LOWER(#{term}) ESCAPE '!'
-            </foreach>
+            <include refid="docTerms"/>
         </if>
         <if test="includeBoth">UNION ALL</if>
         <if test="q.scope.name() != 'DOC'">
@@ -56,13 +89,8 @@
             JOIN dm_doc_chapter c ON c.doc_id = d.id AND c.deleted = ${logicNotDeleted}
             LEFT JOIN dm_doc_chapter_detail t ON t.id = c.id
             WHERE <include refid="visibleDocs"/>
-            <foreach collection="patterns" item="term">
-                AND (
-                    <if test="q.scope.name() != 'CONTENT'">LOWER(c.name) LIKE LOWER(#{term}) ESCAPE '!'</if>
-                    <if test="q.scope.name() == 'ALL'">OR</if>
-                    <if test="q.scope.name() != 'CHAPTER'">LOWER(t.plain_text) LIKE LOWER(#{term}) ESCAPE '!'</if>
-                )
-            </foreach>
+            <bind name="scope" value="q.scope.name()"/>
+            <include refid="chapterTerms"/>
         </if>
         ORDER BY <if test="!q.newest">relevance,</if> updated_at DESC, doc_id, chapter_id
     </select>
